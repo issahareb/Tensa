@@ -10,7 +10,7 @@ export function legalProfile(env = process.env) {
 }
 
 export function legalPage(kind, env = process.env) {
-  const profile = legalProfile(env);
+  const profile = legalProfile(kind === 'imprint' ? {...env, CONTACT_EMAIL: 'Info@tensa.shop'} : env);
   const title = kind === 'imprint' ? 'Impressum' : 'Datenschutz';
   const identity = `<dl><dt>Verantwortlicher Anbieter</dt><dd>${text(profile.operator) || 'Name noch nicht hinterlegt.'}</dd><dt>Ladungsfähige Anschrift</dt><dd>${text(profile.address) || 'Anschrift noch nicht hinterlegt.'}</dd><dt>E-Mail</dt><dd>${profile.email ? `<a href="mailto:${escape(profile.email)}">${escape(profile.email)}</a>` : 'Kontaktadresse noch nicht hinterlegt.'}</dd></dl>`;
   const missing = (kind === 'imprint' ? profile.operator && profile.address && profile.email : profile.complete) ? '' : '<p class="legal-note">Diese Angaben sind noch unvollständig und werden vor der Bewerbung der Anmeldung ergänzt.</p>';
