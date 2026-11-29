@@ -1,4 +1,5 @@
 import {legalPage, legalProfile} from './legal.mjs';
+import {noindexPath,sendSeo} from './seo.mjs';
 import {createCheckout} from './checkout.mjs';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,6 +27,10 @@ async function flushConfirmations(){if(flushing||!ready())return;flushing=true;t
 const confirmationTimer=setInterval(flushConfirmations,60000);confirmationTimer.unref();
 function file(res,path,req=null){try{if(extname(path)==='.bin'){const size=statSync(path).size;res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':size,'Cache-Control':'public,max-age=300'});if(req?.method==='HEAD'){res.end();return}const stream=createReadStream(path);stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);return}const data=readFileSync(path);const mime={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.svg':'image/svg+xml','.webp':'image/webp','.png':'image/png','.jpg':'image/jpeg','.ico':'image/x-icon','.json':'application/json','.mp4':'video/mp4','.glb':'model/gltf-binary','.woff2':'font/woff2','.ttf':'font/ttf'}[extname(path)]||'application/octet-stream';if(req?.headers.range&&extname(path)==='.mp4'){const match=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range);if(!match){res.writeHead(416,{'Content-Range':`bytes */${data.length}`});res.end();return}const start=Number(match[1]),end=match[2]?Math.min(Number(match[2]),data.length-1):data.length-1;if(start> end||start>=data.length){res.writeHead(416,{'Content-Range':`bytes */${data.length}`});res.end();return}res.writeHead(206,{'Content-Type':mime,'Accept-Ranges':'bytes','Content-Range':`bytes ${start}-${end}/${data.length}`,'Content-Length':end-start+1});res.end(data.subarray(start,end+1));return}res.writeHead(200,{'Accept-Ranges':'bytes','Content-Length':data.length,'Content-Type':mime,'Cache-Control':extname(path)==='.html'?'no-store':'public,max-age=300'});res.end(data)}catch{json(res,404,{error:'Nicht gefunden'})}}
 const server=http.createServer(async(req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','same-origin');res.setHeader('X-Frame-Options','DENY');const url=new URL(req.url,'http://localhost');const auth=admin(req);try{
+ const launched=setting('launched')==='true';
+ if(noindexPath(url.pathname,launched))res.setHeader('X-Robots-Tag','noindex, nofollow');
+ if(sendSeo(req,res,url.pathname,launched))return;
+ if(['GET','HEAD'].includes(req.method)&&['/index.html','/gate/','/shop/'].includes(url.pathname)){res.writeHead(301,{Location:url.pathname==='/shop/'?'/shop'+url.search:'/gate'+url.search});res.end();return;}
  if(req.method==='POST'){const origin=req.headers.origin;if(origin&&!['https://www.tensa.shop','https://tensa.shop',process.env.PUBLIC_URL,`http://${req.headers.host}`].includes(origin)){json(res,403,{error:'Ungültiger Ursprung'});return}}
  if(url.pathname==='/api/checkout/webhook'&&req.method==='POST'){const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>262144){json(res,413,{error:'Payload zu groß'});return}chunks.push(chunk)}checkout.webhook(Buffer.concat(chunks),req.headers['stripe-signature']);json(res,200,{received:true});return}
  if(url.pathname==='/api/apple-pay/webhook'&&req.method==='POST'){
