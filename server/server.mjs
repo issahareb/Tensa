@@ -1,7 +1,7 @@
 import {legalPage, legalProfile} from './legal.mjs';
 import {noindexPath,sendSeo} from './seo.mjs';
 import {createCheckout} from './checkout.mjs';
-import {waitlistNotice} from './waitlist-notice.mjs';
+import {customerConfirmation, waitlistNotice} from './waitlist-notice.mjs';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes,createHash,createHmac,timingSafeEqual } from 'node:crypto';
@@ -21,7 +21,8 @@ function admin(req){if(!secret)return false;const c=(req.headers.cookie||'').mat
 const buckets=new Map();function rate(req){const key=secure?(req.headers['x-forwarded-for']||req.socket.remoteAddress):req.socket.remoteAddress;const now=Date.now();let b=buckets.get(key);if(!b||b.time<now-600000){b={time:now,n:0};buckets.set(key,b)}if(buckets.size>10000)for(const [k,v]of buckets)if(v.time<now-600000)buckets.delete(k);return ++b.n<=15}
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))}
 async function body(req){let s='';for await(const chunk of req){s+=chunk;if(s.length>10000)throw Error('too_large')}return JSON.parse(s||'{}')}
-const mailConfigured = () => Boolean(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+const mailFrom = process.env.MAIL_FROM || 'TENSA (No Reply) <buchungen@tensa.shop>';
+const mailConfigured = () => Boolean(process.env.RESEND_API_KEY);
 const ready=()=>!!(mailConfigured()&&process.env.PUBLIC_URL&&legalProfile().complete);
 const pendingNotices = db.prepare(
   'SELECT email, created_at FROM subscribers WHERE notice_pending=1 AND notice_retry_at<=? ORDER BY notice_retry_at, id LIMIT 10'
@@ -40,7 +41,7 @@ async function sendWaitlistNotice(row) {
         'Idempotency-Key': 'waitlist-notice/' + hash(JSON.stringify([row.email, row.created_at])),
       },
       body: JSON.stringify({
-        from: process.env.MAIL_FROM,
+        from: mailFrom,
         to: ['info@tensa.shop'],
         ...waitlistNotice(row.email, row.created_at),
       }),
@@ -62,7 +63,7 @@ async function flushWaitlistNotices() {
 }
 
 setInterval(flushWaitlistNotices, 60000).unref();
-async function mail(email,token){const link=`${process.env.PUBLIC_URL}/confirm?token=${token}`;const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.MAIL_FROM,to:[email],subject:'TENSA. — Bestätige deinen Zugang zu Drop 001',html:`<h1>TENSA.</h1><p>Bestätige deine E-Mail, um einmalig zum Launch informiert zu werden und 15 % Rabatt auf deinen ersten Drop-001-Einkauf zu erhalten. Nicht kombinierbar. Link 24 Stunden gültig.</p><p><a href="${link}">E-Mail bestätigen</a></p><p>Wenn du dich nicht eingetragen hast, ignoriere diese Nachricht.</p>`})});if(!r.ok)throw Error('mail_failed')}
+async function mail(email,token){const link=`${process.env.PUBLIC_URL}/confirm?token=${token}`;const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:mailFrom,to:[email],...customerConfirmation(link)})});if(!r.ok)throw Error('mail_failed')}
 let flushing=false;
 async function flushConfirmations(){if(flushing||!ready())return;flushing=true;try{const rows=db.prepare('SELECT * FROM subscribers WHERE confirmed_at IS NULL AND mail_sent=0 AND send_attempts<5 AND last_attempt<? LIMIT 5').all(Date.now()-900000);for(const row of rows){const token=randomBytes(32).toString('hex');db.prepare('UPDATE subscribers SET token_hash=?,token_expires=?,send_attempts=send_attempts+1,last_attempt=? WHERE id=?').run(hash(token),Date.now()+86400000,Date.now(),row.id);try{await mail(row.email,token);db.prepare('UPDATE subscribers SET mail_sent=1 WHERE id=?').run(row.id)}catch{console.warn('Confirmation delivery deferred; no personal data logged.')}}}finally{flushing=false}}
 const confirmationTimer=setInterval(flushConfirmations,60000);confirmationTimer.unref();
@@ -113,7 +114,7 @@ const server=http.createServer(async(req,res)=>{res.setHeader('X-Content-Type-Op
  if(url.pathname==='/api/admin/login'&&req.method==='POST'){if(!rate(req)){json(res,429,{error:'Bitte später erneut versuchen.'});return}const b=await body(req);if(!secret||!equal(hash(String(b.password||'')),hash(secret))){json(res,401,{error:'Zugang nicht möglich.'});return}const time=String(Date.now()+8*3600000);res.setHeader('Set-Cookie',`tensa_session=${time}.${sign(time)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800${secure?'; Secure':''}`);json(res,200,{ok:true});return}
  if(url.pathname.startsWith('/api/admin/')){if(!auth){json(res,401,{error:'Anmeldung erforderlich'});return}if(url.pathname==='/api/admin/orders'&&req.method==='GET'){json(res,200,{orders:checkout.manual.list()});return}
  if(url.pathname==='/api/admin/orders/action'&&req.method==='POST'){const b=await body(req);json(res,200,b.action==='reconcile_paypal'?await checkout.paypal.reconcile(b.id):checkout.manual.update(b.id,b.action));return}
- if(url.pathname==='/api/admin/state'){json(res,200,{launched:setting('launched')==='true',price:setting('price'),subscribers:db.prepare('SELECT count(*) total,sum(confirmed_at IS NOT NULL) confirmed FROM subscribers').get(),waitlistReady:ready(),legalReady:legalProfile().complete,missingSetup:['RESEND_API_KEY','MAIL_FROM','PUBLIC_URL','SHOP_OPERATOR','SHOP_ADDRESS','CONTACT_EMAIL','PRIVACY_RETENTION_TEXT'].filter(key=>!process.env[key])});return}if(url.pathname==='/api/admin/launch'&&req.method==='POST'){const b=await body(req);if(b.launched&&!setting('price')){json(res,400,{error:'Zuerst den finalen Preis festlegen.'});return}set('launched',b.launched===true);json(res,200,{launched:b.launched===true});return}if(url.pathname==='/api/admin/price'&&req.method==='POST'){const b=await body(req);if(!Number.isFinite(b.price)||b.price<=0||b.price>10000){json(res,400,{error:'Ungültiger Preis'});return}set('price',b.price);json(res,200,{ok:true});return}if(url.pathname==='/api/admin/export'){res.setHeader('Content-Disposition','attachment; filename="tensa-waitlist.csv"');res.setHeader('Content-Type','text/csv');res.setHeader('Cache-Control','no-store');const rows=db.prepare('SELECT email,confirmed_at,discount,discount_percent FROM subscribers WHERE confirmed_at IS NOT NULL').all();const csv=v=>'"'+(String(v).match(/^[=+@-]/)?"'":'')+String(v).replaceAll('"','""')+'"';res.end('email,confirmed_at,discount,discount_percent\n'+rows.map(r=>Object.values(r).map(csv).join(',')).join('\n'));return}json(res,404,{error:'Nicht gefunden'});return}
+ if(url.pathname==='/api/admin/state'){json(res,200,{launched:setting('launched')==='true',price:setting('price'),subscribers:db.prepare('SELECT count(*) total,sum(confirmed_at IS NOT NULL) confirmed FROM subscribers').get(),waitlistReady:ready(),legalReady:legalProfile().complete,missingSetup:['RESEND_API_KEY','PUBLIC_URL','SHOP_OPERATOR','SHOP_ADDRESS','CONTACT_EMAIL','PRIVACY_RETENTION_TEXT'].filter(key=>!process.env[key])});return}if(url.pathname==='/api/admin/launch'&&req.method==='POST'){const b=await body(req);if(b.launched&&!setting('price')){json(res,400,{error:'Zuerst den finalen Preis festlegen.'});return}set('launched',b.launched===true);json(res,200,{launched:b.launched===true});return}if(url.pathname==='/api/admin/price'&&req.method==='POST'){const b=await body(req);if(!Number.isFinite(b.price)||b.price<=0||b.price>10000){json(res,400,{error:'Ungültiger Preis'});return}set('price',b.price);json(res,200,{ok:true});return}if(url.pathname==='/api/admin/export'){res.setHeader('Content-Disposition','attachment; filename="tensa-waitlist.csv"');res.setHeader('Content-Type','text/csv');res.setHeader('Cache-Control','no-store');const rows=db.prepare('SELECT email,confirmed_at,discount,discount_percent FROM subscribers WHERE confirmed_at IS NOT NULL').all();const csv=v=>'"'+(String(v).match(/^[=+@-]/)?"'":'')+String(v).replaceAll('"','""')+'"';res.end('email,confirmed_at,discount,discount_percent\n'+rows.map(r=>Object.values(r).map(csv).join(',')).join('\n'));return}json(res,404,{error:'Nicht gefunden'});return}
  if(url.pathname==='/studio/light'||url.pathname==='/studio/halo'){if(!auth){res.writeHead(302,{Location:'/studio'});res.end();return}file(res,'private/light.html');return}
  if(url.pathname==='/studio'){file(res,'private/studio.html');return}
  if(url.pathname==='/gate'){file(res,'dist/index.html');return}
