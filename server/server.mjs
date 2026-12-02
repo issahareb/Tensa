@@ -1,6 +1,7 @@
 import {legalPage, legalProfile} from './legal.mjs';
 import {noindexPath,sendSeo} from './seo.mjs';
 import {createCheckout} from './checkout.mjs';
+import {waitlistNotice} from './waitlist-notice.mjs';
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes,createHash,createHmac,timingSafeEqual } from 'node:crypto';
@@ -8,7 +9,7 @@ import { mkdirSync,readFileSync,existsSync,createReadStream,statSync } from 'nod
 import { resolve,extname } from 'node:path';
 const dir=process.env.DATA_DIR||'./data';mkdirSync(dir,{recursive:true});
 const db=new DatabaseSync(resolve(dir,'tensa.sqlite'));db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS subscribers (id INTEGER PRIMARY KEY,email TEXT UNIQUE NOT NULL,created_at TEXT NOT NULL,confirmed_at TEXT,token_hash TEXT,token_expires INTEGER,consent_version TEXT NOT NULL,discount TEXT,mail_sent INTEGER DEFAULT 0);`);
-const columns=new Set(db.prepare('PRAGMA table_info(subscribers)').all().map(c=>c.name));for(const [name,type] of [['discount_percent','INTEGER DEFAULT 15'],['send_attempts','INTEGER DEFAULT 0'],['last_attempt','INTEGER DEFAULT 0']])if(!columns.has(name))db.exec(`ALTER TABLE subscribers ADD COLUMN ${name} ${type}`);
+const columns=new Set(db.prepare('PRAGMA table_info(subscribers)').all().map(c=>c.name));for(const [name,type] of [['discount_percent','INTEGER DEFAULT 15'],['send_attempts','INTEGER DEFAULT 0'],['last_attempt','INTEGER DEFAULT 0'],['notice_pending','INTEGER NOT NULL DEFAULT 0'],['notice_retry_at','INTEGER NOT NULL DEFAULT 0']])if(!columns.has(name))db.exec(`ALTER TABLE subscribers ADD COLUMN ${name} ${type}`);
 const setting=(k,d='')=>db.prepare('SELECT value FROM settings WHERE key=?').get(k)?.value??d;
 const set=(k,v)=>db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,String(v));
 const checkout=createCheckout({db,setting});
@@ -20,7 +21,47 @@ function admin(req){if(!secret)return false;const c=(req.headers.cookie||'').mat
 const buckets=new Map();function rate(req){const key=secure?(req.headers['x-forwarded-for']||req.socket.remoteAddress):req.socket.remoteAddress;const now=Date.now();let b=buckets.get(key);if(!b||b.time<now-600000){b={time:now,n:0};buckets.set(key,b)}if(buckets.size>10000)for(const [k,v]of buckets)if(v.time<now-600000)buckets.delete(k);return ++b.n<=15}
 function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data))}
 async function body(req){let s='';for await(const chunk of req){s+=chunk;if(s.length>10000)throw Error('too_large')}return JSON.parse(s||'{}')}
-const ready=()=>!!(process.env.RESEND_API_KEY&&process.env.MAIL_FROM&&process.env.PUBLIC_URL&&legalProfile().complete);
+const mailConfigured = () => Boolean(process.env.RESEND_API_KEY && process.env.MAIL_FROM);
+const ready=()=>!!(mailConfigured()&&process.env.PUBLIC_URL&&legalProfile().complete);
+const pendingNotices = db.prepare(
+  'SELECT email, created_at FROM subscribers WHERE notice_pending=1 AND notice_retry_at<=? ORDER BY notice_retry_at, id LIMIT 10'
+);
+const noticesInFlight = new Set();
+
+async function sendWaitlistNotice(row) {
+  if (!mailConfigured() || noticesInFlight.has(row.email)) return;
+  noticesInFlight.add(row.email);
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'waitlist-notice/' + hash(JSON.stringify([row.email, row.created_at])),
+      },
+      body: JSON.stringify({
+        from: process.env.MAIL_FROM,
+        to: ['info@tensa.shop'],
+        ...waitlistNotice(row.email, row.created_at),
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw Error('waitlist_notice_failed');
+    db.prepare('UPDATE subscribers SET notice_pending=0 WHERE email=?').run(row.email);
+  } catch {
+    db.prepare('UPDATE subscribers SET notice_retry_at=? WHERE email=?').run(Date.now() + 900000, row.email);
+    console.warn('Waitlist notification deferred; no personal data logged.');
+  } finally {
+    noticesInFlight.delete(row.email);
+  }
+}
+
+async function flushWaitlistNotices() {
+  if (!mailConfigured()) return;
+  for (const row of pendingNotices.all(Date.now())) await sendWaitlistNotice(row);
+}
+
+setInterval(flushWaitlistNotices, 60000).unref();
 async function mail(email,token){const link=`${process.env.PUBLIC_URL}/confirm?token=${token}`;const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:`Bearer ${process.env.RESEND_API_KEY}`,'Content-Type':'application/json'},body:JSON.stringify({from:process.env.MAIL_FROM,to:[email],subject:'TENSA. — Bestätige deinen Zugang zu Drop 001',html:`<h1>TENSA.</h1><p>Bestätige deine E-Mail, um einmalig zum Launch informiert zu werden und 15 % Rabatt auf deinen ersten Drop-001-Einkauf zu erhalten. Nicht kombinierbar. Link 24 Stunden gültig.</p><p><a href="${link}">E-Mail bestätigen</a></p><p>Wenn du dich nicht eingetragen hast, ignoriere diese Nachricht.</p>`})});if(!r.ok)throw Error('mail_failed')}
 let flushing=false;
 async function flushConfirmations(){if(flushing||!ready())return;flushing=true;try{const rows=db.prepare('SELECT * FROM subscribers WHERE confirmed_at IS NULL AND mail_sent=0 AND send_attempts<5 AND last_attempt<? LIMIT 5').all(Date.now()-900000);for(const row of rows){const token=randomBytes(32).toString('hex');db.prepare('UPDATE subscribers SET token_hash=?,token_expires=?,send_attempts=send_attempts+1,last_attempt=? WHERE id=?').run(hash(token),Date.now()+86400000,Date.now(),row.id);try{await mail(row.email,token);db.prepare('UPDATE subscribers SET mail_sent=1 WHERE id=?').run(row.id)}catch{console.warn('Confirmation delivery deferred; no personal data logged.')}}}finally{flushing=false}}
@@ -60,7 +101,11 @@ const server=http.createServer(async(req,res)=>{res.setHeader('X-Content-Type-Op
  const b=await body(req);if(b.website){json(res,200,{message:'Bitte prüfe dein Postfach.'});return}
  const email=String(b.email||'').trim().toLowerCase();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||b.consent!==true){json(res,400,{error:'Bitte gib eine gültige E-Mail ein und bestätige die Einwilligung.'});return}
  const old=db.prepare('SELECT * FROM subscribers WHERE email=?').get(email);
- if(!old)db.prepare('INSERT INTO subscribers(email,created_at,consent_version,discount_percent) VALUES(?,?,?,15)').run(email,new Date().toISOString(),'launch-15-v2');
+ if(!old){
+  const createdAt = new Date().toISOString();
+  db.prepare('INSERT INTO subscribers(email,created_at,consent_version,discount_percent,notice_pending) VALUES(?,?,?,15,1)').run(email,createdAt,'launch-15-v2');
+  void sendWaitlistNotice({email, created_at: createdAt});
+ }
  else if(!old.confirmed_at&&(!old.token_expires||old.token_expires<Date.now()))db.prepare('UPDATE subscribers SET mail_sent=0,send_attempts=0,discount_percent=15,consent_version=? WHERE id=?').run('launch-15-v2',old.id);
  if(ready()){await flushConfirmations();json(res,202,{message:'Deine Adresse ist vorgemerkt. Bestätige sie über die E-Mail, die wir dir zusenden. Du erhältst zum Launch deinen 15-%-Code.'})}
  else json(res,202,{message:'Deine Adresse ist vorgemerkt. Die Bestätigungs-Mail folgt, sobald unser Versand bereit ist. Zum Launch erhältst du 15 % Rabatt.'});return}
